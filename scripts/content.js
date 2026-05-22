@@ -15,11 +15,11 @@ const SITE_CONFIGS = {
     inputSelector: 'textarea#prompt-textarea, textarea[placeholder*="ChatGPT"], textarea'
   },
   claude: {
-    messageSelector: '[data-testid="user-message"], .font-user-message, div[class*="UserMessage"], [data-testid="assistant-message"], [data-testid="bot-message"], .font-claude-message, div[class*="ClaudeMessage"]',
-    userSelector: '[data-testid="user-message"], .font-user-message, div[class*="UserMessage"]',
-    assistantSelector: '[data-testid="assistant-message"], [data-testid="bot-message"], .font-claude-message, div[class*="ClaudeMessage"]',
-    userContentSelector: null,
-    assistantContentSelector: '.prose, .markdown',
+    messageSelector: '[role="group"], [data-testid="user-message"], .font-user-message, .font-styrene, [class*="font-styrene"], [data-testid="assistant-message"], [data-testid="bot-message"], .font-claude-message, .font-claude-response, .font-claude-response-body, .font-tiempos, [class*="font-tiempos"]',
+    userSelector: '[data-testid="user-message"], .font-user-message, .font-styrene, [class*="font-styrene"]',
+    assistantSelector: '[data-testid="assistant-message"], [data-testid="bot-message"], .font-claude-message, .font-claude-response, .font-claude-response-body, .font-tiempos, [class*="font-tiempos"]',
+    userContentSelector: '.font-user-message, .font-styrene, [class*="font-styrene"], [data-testid="user-message"]',
+    assistantContentSelector: '.font-claude-message, .font-claude-response, .font-claude-response-body, .font-tiempos, [class*="font-tiempos"], .prose, .markdown',
     inputSelector: 'div[contenteditable="true"], .ProseMirror, textarea'
   },
   gemini: {
@@ -187,6 +187,129 @@ function getUniqueElements(selector) {
 }
 
 /**
+ * Specialized Claude chat context extractor using stable attributes, DOM traversal, and node cleaning.
+ * @returns {Promise<Array<{role: string, text: string, images?: string[]}>>}
+ */
+async function captureClaudeContext() {
+  const turns = [];
+  
+  // 1. Find all user message elements (using multiple fallback selectors)
+  const userMsgElements = Array.from(document.querySelectorAll('[data-testid="user-message"], .font-user-message, .font-styrene, [class*="font-styrene"]'));
+  
+  // 2. Find all assistant message elements and copy buttons/action bars as dual indicators
+  const assistantMsgElements = Array.from(document.querySelectorAll('[data-testid="assistant-message"], [data-testid="bot-message"], .font-claude-message, .font-claude-response, .font-claude-response-body, .font-tiempos, [class*="font-tiempos"]'));
+  const copyButtons = Array.from(document.querySelectorAll('[data-testid="action-bar-copy"], button[aria-label*="Copy"], button[aria-label*="copy"]'));
+  const allAssistantIndicators = [...assistantMsgElements, ...copyButtons];
+  
+  // Helper to find the turn container element in the chat feed
+  function findTurnContainer(el) {
+    let current = el;
+    // First, try to find a parent with role="group", which Claude uses for turn rows.
+    while (current && current.tagName !== 'BODY') {
+      if (current.getAttribute('role') === 'group') {
+        return current;
+      }
+      current = current.parentElement;
+    }
+
+    // Fallback: find the parent containing both user message and copy buttons
+    current = el;
+    while (current && current.tagName !== 'BODY') {
+      const parent = current.parentElement;
+      if (parent) {
+        const hasUser = parent.querySelector('[data-testid="user-message"], .font-user-message, .font-styrene, [class*="font-styrene"]');
+        const hasCopy = parent.querySelector('[data-testid="action-bar-copy"], button[aria-label*="Copy"], button[aria-label*="copy"]');
+        if (hasUser && hasCopy) {
+          return current;
+        }
+      }
+      current = parent;
+    }
+    return el;
+  }
+
+  const allTurns = [];
+  
+  userMsgElements.forEach(el => {
+    allTurns.push({
+      role: 'user',
+      element: findTurnContainer(el),
+      contentElement: el
+    });
+  });
+  
+  allAssistantIndicators.forEach(indicator => {
+    allTurns.push({
+      role: 'assistant',
+      element: findTurnContainer(indicator),
+      contentElement: indicator
+    });
+  });
+  
+  // Deduplicate turns by their container element
+  const uniqueTurnsMap = new Map();
+  allTurns.forEach(turn => {
+    if (turn.element) {
+      if (uniqueTurnsMap.has(turn.element)) {
+        const existing = uniqueTurnsMap.get(turn.element);
+        // Prefer 'user' classification if a container contains user content element
+        if (existing.role === 'assistant' && turn.role === 'user') {
+          uniqueTurnsMap.set(turn.element, turn);
+        }
+      } else {
+        uniqueTurnsMap.set(turn.element, turn);
+      }
+    }
+  });
+  
+  const uniqueTurns = Array.from(uniqueTurnsMap.values());
+  
+  // Sort chronologically using compareDocumentPosition
+  uniqueTurns.sort((a, b) => {
+    const pos = a.element.compareDocumentPosition(b.element);
+    if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+      return -1;
+    }
+    if (pos & Node.DOCUMENT_POSITION_PRECEDING) {
+      return 1;
+    }
+    return 0;
+  });
+  
+  // Extract clean text and images from each chronological turn
+  for (const turn of uniqueTurns) {
+    if (turn.role === 'user') {
+      const text = cleanText(turn.contentElement.innerText || turn.contentElement.textContent);
+      const images = await extractImages(turn.element);
+      turns.push({ role: 'user', text, images });
+    } else {
+      // Assistant message: clone turn container and remove buttons, icons, action bars
+      const cloned = turn.element.cloneNode(true);
+      const selectorsToRemove = [
+        'button', 
+        'svg', 
+        'style', 
+        'script', 
+        '[data-testid="action-bar-copy"]',
+        '.action-bar',
+        '[aria-label="Message actions"]'
+      ];
+      selectorsToRemove.forEach(sel => {
+        cloned.querySelectorAll(sel).forEach(el => el.remove());
+      });
+      
+      const text = cleanText(cloned.innerText || cloned.textContent);
+      if (text) {
+        const images = await extractImages(turn.element);
+        turns.push({ role: 'assistant', text, images });
+      }
+    }
+  }
+  
+  return turns;
+}
+
+/**
  * Scrapes the conversation text and images from the page
  * @returns {Promise<Array<{role: string, text: string, images?: string[]}>>}
  */
@@ -196,6 +319,10 @@ async function captureChatContext() {
     throw new Error('Unsupported website domain');
   }
 
+  if (site === 'claude') {
+    return await captureClaudeContext();
+  }
+
   const config = SITE_CONFIGS[site];
   const turns = [];
 
@@ -203,16 +330,25 @@ async function captureChatContext() {
 
   for (const el of messageElements) {
     const isUser = el.matches(config.userSelector) || el.querySelector(config.userSelector);
-    const isAssistant = el.matches(config.assistantSelector) || el.querySelector(config.assistantSelector);
+    let isAssistant = el.matches(config.assistantSelector) || el.querySelector(config.assistantSelector);
+
+    // Heuristic fallback for assistant messages (e.g. if styling classes changed but copy actions remain)
+    if (!isUser && !isAssistant) {
+      if (el.querySelector('button[data-testid="action-bar-copy"]') || 
+          el.querySelector('button[aria-label*="Copy"]') || 
+          el.querySelector('button[aria-label*="copy"]')) {
+        isAssistant = true;
+      }
+    }
 
     if (isUser) {
       const contentEl = config.userContentSelector ? (el.querySelector(config.userContentSelector) || el) : el;
-      const text = cleanText(contentEl.innerText);
+      const text = cleanText(contentEl.innerText || contentEl.textContent);
       const images = await extractImages(el);
       turns.push({ role: 'user', text, images });
     } else if (isAssistant) {
       const contentEl = config.assistantContentSelector ? (el.querySelector(config.assistantContentSelector) || el) : el;
-      const text = cleanText(contentEl.innerText);
+      const text = cleanText(contentEl.innerText || contentEl.textContent);
       const images = await extractImages(el);
       turns.push({ role: 'assistant', text, images });
     }
